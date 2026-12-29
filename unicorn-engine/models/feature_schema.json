@@ -1,0 +1,22 @@
+{
+  "features": [
+    "flow_duration",
+    "fwd_pkts",
+    "bwd_pkts",
+    "fwd_bwd_ratio",
+    "packet_rate",
+    "byte_rate",
+    "avg_pkt_size",
+    "pkt_len_std",
+    "mean_iat",
+    "syn_psh_flags",
+    "protocol_flag"
+  ],
+  "classes": {
+    "0": "BENIGN",
+    "1": "VOLUMETRIC_DDOS",
+    "2": "RECONNAISSANCE",
+    "3": "INJECTION",
+    "4": "BRUTE_FORCE"
+  }
+}
