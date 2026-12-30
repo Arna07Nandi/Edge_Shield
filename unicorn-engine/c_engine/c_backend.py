@@ -20,11 +20,8 @@ CLASS_MAP = {
     4: "BRUTE_FORCE",
 }
 
-# Match the v2.2 confidence-gating thresholds:
-# [BENIGN, VOLUMETRIC_DDOS, RECONNAISSANCE, INJECTION, BRUTE_FORCE]
 DEFAULT_THRESHOLDS = (0.0, 0.50, 0.60, 0.70, 0.55)
 
-# Exact 13-feature order expected by unicorn_model.h:
 FEATURE_NAMES = (
     "flow_duration",
     "fwd_pkts",
@@ -42,6 +39,33 @@ FEATURE_NAMES = (
 )
 
 
+def quantize_feature_i64(val: float, reject_nan: bool = True) -> int:
+    """
+    Quantize a float feature to fixed-point int64 (scale=1e6) matching LightGBM's
+    ordering semantics for +/-inf:
+      - +inf -> INT64_MAX_SAFE (routes right on every split threshold)
+      - -inf -> INT64_MIN_SAFE (routes left on every split threshold)
+      - NaN  -> raises ValueError when reject_nan=True (fixed-point int64 has no NaN/default_left bit)
+    Note: Fixed-point quantization at 1e-6 resolution can shift split outcomes for inputs
+    within 1e-6 of a learned threshold compared to float64 LightGBM.
+    """
+    v = float(val)
+    if math.isnan(v):
+        if reject_nan:
+            raise ValueError("NaN feature value is unsupported by fixed-point int64 backend")
+        return 0
+    if math.isinf(v):
+        return INT64_MAX_SAFE if v > 0.0 else INT64_MIN_SAFE
+
+    max_unscaled = INT64_MAX_SAFE / SCALE
+    min_unscaled = INT64_MIN_SAFE / SCALE
+    if v >= max_unscaled:
+        return INT64_MAX_SAFE
+    if v <= min_unscaled:
+        return INT64_MIN_SAFE
+    return int(round(v * SCALE))
+
+
 class UnicornCBackend:
     """Drop-in fixed-point C inference backend backed by unicorn.dll / libunicorn.so."""
 
@@ -50,6 +74,7 @@ class UnicornCBackend:
         lib_path: str | Path = "c_engine/unicorn.dll",
         thresholds: Sequence[float] = DEFAULT_THRESHOLDS,
         warmup: bool = True,
+        reject_nan: bool = True,
     ) -> None:
         resolved = Path(lib_path).resolve()
         if not resolved.is_file():
@@ -58,6 +83,7 @@ class UnicornCBackend:
             raise ValueError(f"Expected 5 class thresholds, got {len(thresholds)}")
 
         self.lib_path = resolved
+        self.reject_nan = reject_nan
         self._lib = ctypes.CDLL(str(resolved))
 
         self._predict_gated = self._lib.unicorn_predict_gated
@@ -68,12 +94,9 @@ class UnicornCBackend:
         ]
         self._predict_gated.restype = ctypes.c_int
 
-        # Read-only after init; safe to share across threads
         self._thresh_buf = (ctypes.c_double * 5)(*(float(t) for t in thresholds))
-        # Per-thread reusable scratch buffers (thread-safe + zero per-flow allocs)
         self._tls = threading.local()
 
-        # Pre-fault all 4 KB pages of the 1.3 MB .rdata node table & warm I-cache/TLS
         if warmup:
             zero_vec = (0.0,) * 13
             for _ in range(3):
@@ -93,31 +116,14 @@ class UnicornCBackend:
     def predict_flow(
         self, features: Sequence[float]
     ) -> Tuple[int, str, float, list[float]]:
-        """
-        Classify a single 13-feature flow vector.
-
-        Returns:
-            (class_id, class_label, confidence, probs_list)
-        """
         if len(features) != 13:
             raise ValueError(f"Expected 13 features, got {len(features)}")
 
         feat_buf, prob_buf = self._get_buffers()
-        isfinite = math.isfinite
-        scale = SCALE
-        hi = INT64_MAX_SAFE
-        lo = INT64_MIN_SAFE
-
+        q = quantize_feature_i64
+        reject_nan = self.reject_nan
         for i in range(13):
-            v = float(features[i])
-            if not isfinite(v):
-                v = 0.0
-            scaled = int(round(v * scale))
-            if scaled > hi:
-                scaled = hi
-            elif scaled < lo:
-                scaled = lo
-            feat_buf[i] = scaled
+            feat_buf[i] = q(features[i], reject_nan=reject_nan)
 
         cls_id = int(self._predict_gated(feat_buf, self._thresh_buf, prob_buf))
         probs = [prob_buf[0], prob_buf[1], prob_buf[2], prob_buf[3], prob_buf[4]]
@@ -126,23 +132,4 @@ class UnicornCBackend:
     def predict_batch(
         self, rows: Iterable[Sequence[float]]
     ) -> list[Tuple[int, str, float, list[float]]]:
-        """Classify multiple 13-feature vectors sequentially using reused buffers."""
         return [self.predict_flow(row) for row in rows]
-
-
-if __name__ == "__main__":
-    import time
-
-    backend = UnicornCBackend("c_engine/unicorn.dll")
-    # Quick smoke test: TCP SYN flood profile (6 packets, 54 bytes, 0.4ms IAT, SYN=1, TCP=6)
-    syn_vec = [0.002, 6.0, 0.0, 6.0, 3000.0, 162000.0, 54.0, 54.0, 0.0, 0.0004, 0.0, 1.0, 6.0]
-    cls_id, label, conf, probs = backend.predict_flow(syn_vec)
-    print(f"[Smoke] {label} ({conf:.4f}) | probs={[round(p, 4) for p in probs]}")
-
-    for _ in range(200):
-        backend.predict_flow(syn_vec)
-    t0 = time.perf_counter()
-    for _ in range(5000):
-        backend.predict_flow(syn_vec)
-    us = (time.perf_counter() - t0) * 1e6 / 5000.0
-    print(f"[Bench] 5,000 flows via UnicornCBackend: {us:.2f} us/flow")

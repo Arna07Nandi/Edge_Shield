@@ -1,4 +1,6 @@
 {
+  "version": "2.2",
+  "num_features": 13,
   "features": [
     "flow_duration",
     "fwd_pkts",
@@ -7,16 +9,24 @@
     "packet_rate",
     "byte_rate",
     "avg_pkt_size",
+    "max_pkt_size",
     "pkt_len_std",
     "mean_iat",
-    "syn_psh_flags",
+    "iat_std",
+    "tcp_flags_mask",
     "protocol_flag"
   ],
-  "classes": {
+  "class_map": {
     "0": "BENIGN",
     "1": "VOLUMETRIC_DDOS",
     "2": "RECONNAISSANCE",
     "3": "INJECTION",
     "4": "BRUTE_FORCE"
+  },
+  "thresholds": {
+    "1": 0.50,
+    "2": 0.60,
+    "3": 0.70,
+    "4": 0.55
   }
 }

@@ -1,11 +1,11 @@
 """
-Unicorn Engine v2.2 -- 13-Feature Production Engine & Verification Suite
+Unicorn Engine v2.2.1 -- Hardened 13-Feature Stateful Network Defense Engine
 Supports Fixed-Point C DLL (unicorn.dll / libunicorn.so), native LightGBM text
 format (unicorn_lgbm.txt), and pure-Python JSON fallback (unicorn_trees.json).
 
 Usage:
   Simulation (auto): python unicorn_engine_v22.py
-  Simulation (C):    python unicorn_engine_v22.py --backend c --c-lib c_engine/unicorn.dll
+  Simulation (C):    python unicorn_engine_v22.py --backend c
   Simulation (LGBM): python unicorn_engine_v22.py --backend lgbm
   Live sniffing:     sudo python unicorn_engine_v22.py --live --iface eth0
 """
@@ -19,16 +19,14 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import FrozenSet, Iterable, List, Optional, Tuple
 
 import numpy as np
 
-# Ensure project root is importable even if launched from another directory
 _ROOT_DIR = Path(__file__).resolve().parent
 if str(_ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(_ROOT_DIR))
 
-# Exact 13-feature order locked in your Kaggle v2.2 model
 FEATURE_NAMES = [
     "flow_duration",
     "fwd_pkts",
@@ -62,14 +60,24 @@ VERDICT_TTL_SEC = 30.0
 MIN_PKTS_FOR_INFERENCE = 6
 CLEANUP_INTERVAL_PKTS = 1000
 
+# Layer 1: /24 Subnet Token Bucket (non-negative clamped)
 SUBNET_BUCKET_CAPACITY = 200.0
 SUBNET_REFILL_RATE = 40.0
 
-MALICIOUS_TLS_FINGERPRINTS = {"t13_02_62ed6f6ca7ad"}
+# Layer 1.5: Deterministic L4 Protocol & Cross-Tuple New-Flow Guards
+MAX_PURE_SYN_BYTES = 256        # Standard IP + max TCP options <= 134 B; blocks oversized SYN floods
+SRC_NEW_FLOW_CAPACITY = 20.0    # Max burst of distinct new 5-tuples per source IP
+SRC_NEW_FLOW_REFILL = 5.0       # Steady-state new 5-tuples/sec per source IP
+
+# Layer 2: BENIGN Cache Re-Validation (prevents allowed-flow smuggling)
+BENIGN_CACHE_MAX_PKTS = 64      # Force ML re-validation after N cached packets on a BENIGN flow
+
+# Layer 3: Configurable JA4 TLS IoC Blocklist (EMPTY by default)
+DEFAULT_TLS_BLOCKLIST: FrozenSet[str] = frozenset()
 
 
 # ---------------------------------------------------------------------------
-# 1. MULTI-BACKEND LOADER (Fixed-Point C / Native LightGBM / JSON Fallback)
+# 1. STRICT SCHEMA VALIDATION & MULTI-BACKEND LOADER
 # ---------------------------------------------------------------------------
 
 def _find_file(explicit: Optional[str], default_name: str, subdirs=("models", ".")) -> Optional[Path]:
@@ -94,14 +102,43 @@ def _default_c_lib_name() -> str:
     return "libunicorn.so"
 
 
-def load_thresholds(schema_arg: Optional[str]) -> dict:
+def load_and_validate_schema(schema_arg: Optional[str], strict: bool = True) -> dict:
+    """
+    Load models/feature_schema.json and strictly verify that its feature list
+    matches FEATURE_NAMES (13 features, exact order) and contains valid thresholds.
+    """
     path = _find_file(schema_arg, "feature_schema.json")
     if path is None:
+        if strict and schema_arg is not None:
+            raise FileNotFoundError(f"Schema file not found: {schema_arg}")
         return DEFAULT_THRESHOLDS.copy()
-    with open(path, "r") as f:
+
+    with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
-    raw = data.get("thresholds", DEFAULT_THRESHOLDS)
-    return {int(k): float(v) for k, v in raw.items()}
+
+    schema_features = data.get("features")
+    if schema_features != FEATURE_NAMES:
+        raise ValueError(
+            f"Schema feature mismatch in {path}: expected {len(FEATURE_NAMES)} features "
+            f"{FEATURE_NAMES}, got {len(schema_features) if isinstance(schema_features, list) else None} "
+            f"features {schema_features}"
+        )
+
+    raw_thresh = data.get("thresholds")
+    if not isinstance(raw_thresh, dict):
+        raise ValueError(f"Schema {path} is missing required 'thresholds' mapping.")
+
+    thresholds = {}
+    for cls_id in (1, 2, 3, 4):
+        val = raw_thresh.get(str(cls_id), raw_thresh.get(cls_id))
+        if val is None:
+            raise ValueError(f"Schema {path} is missing threshold for class {cls_id} ({CLASS_MAP[cls_id]}).")
+        fval = float(val)
+        if not (0.0 < fval <= 1.0):
+            raise ValueError(f"Invalid threshold for class {cls_id}: {fval} (must be in (0, 1]).")
+        thresholds[cls_id] = fval
+
+    return thresholds
 
 
 def _thresholds_to_tuple(thresholds: dict) -> Tuple[float, float, float, float, float]:
@@ -137,6 +174,11 @@ def _load_lgbm_backend(txt_arg: Optional[str]):
     import lightgbm as lgb
 
     booster = lgb.Booster(model_file=str(txt_path))
+    if booster.num_feature() != len(FEATURE_NAMES):
+        raise ValueError(
+            f"LightGBM model {txt_path} expects {booster.num_feature()} features, "
+            f"but engine provides {len(FEATURE_NAMES)}."
+        )
 
     class NativeBoosterWrapper:
         def predict_proba(self, x_row: list) -> np.ndarray:
@@ -150,8 +192,12 @@ def _load_json_backend(json_arg: Optional[str]):
     json_path = _find_file(json_arg, "unicorn_trees.json")
     if json_path is None:
         return None
-    with open(json_path, "r") as f:
+    with open(json_path, "r", encoding="utf-8") as f:
         dump = json.load(f)
+    if dump.get("feature_names") != FEATURE_NAMES:
+        raise ValueError(
+            f"JSON tree dump {json_path} feature_names mismatch: {dump.get('feature_names')}"
+        )
     num_class = int(dump["num_class"])
     trees = dump["tree_info"]
 
@@ -185,7 +231,7 @@ def load_booster(
             target = c_lib_arg or f"c_engine/{_default_c_lib_name()}"
             raise FileNotFoundError(
                 f"C backend requested but shared library not found at '{target}'. "
-                "Compile it with build_phase3.py first."
+                "Compile it on this OS with: python build_phase3.py"
             )
         return res
 
@@ -201,7 +247,6 @@ def load_booster(
             raise FileNotFoundError("JSON backend requested but 'unicorn_trees.json' was not found.")
         return res
 
-    # Auto mode: prefer Fixed-Point C -> LightGBM Native -> JSON Fallback
     try:
         res = _load_c_backend(c_lib_arg, thresholds)
         if res is not None:
@@ -218,13 +263,13 @@ def load_booster(
             return res
 
     raise FileNotFoundError(
-        "No inference backend found. Place 'c_engine/unicorn.dll', 'models/unicorn_lgbm.txt', "
-        "or 'models/unicorn_trees.json' in the project directory."
+        "No inference backend found. Run 'python build_phase3.py' to compile the C library "
+        "for your OS, or place 'models/unicorn_lgbm.txt' in the project directory."
     )
 
 
 # ---------------------------------------------------------------------------
-# 2. FLOW TRACKER, SUBNET BUCKET & JA4-LITE TLS FINGERPRINTER
+# 2. FLOW TRACKER, NON-NEGATIVE TOKEN BUCKETS & SPEC-ALIGNED JA4 PARSER
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -244,63 +289,220 @@ class FlowState:
     tls_fingerprint: Optional[str] = None
 
 
-class SubnetTokenBucket:
-    def __init__(self, capacity: float, refill_rate: float, max_subnets: int = 20_000):
-        self.capacity = capacity
-        self.refill_rate = refill_rate
-        self.max_subnets = max_subnets
+@dataclass
+class CachedVerdict:
+    label: str
+    cached_at: float
+    hits: int = 0
+    established_tcp: bool = False
+
+
+class TokenBucketTable:
+    """Bounded-LRU token bucket that never accumulates negative token debt."""
+
+    def __init__(self, capacity: float, refill_rate: float, max_keys: int = 20_000):
+        self.capacity = float(capacity)
+        self.refill_rate = float(refill_rate)
+        self.max_keys = int(max_keys)
         self.buckets: OrderedDict[str, Tuple[float, float]] = OrderedDict()
 
+    def allow(self, key: str, now: float) -> bool:
+        tokens, last_ts = self.buckets.get(key, (self.capacity, now))
+        elapsed = max(0.0, now - last_ts)
+        tokens = min(self.capacity, tokens + elapsed * self.refill_rate)
+        if tokens >= 1.0:
+            tokens -= 1.0
+            allowed = True
+        else:
+            # Clamp at >= 0.0: denied packets NEVER incur unbounded debt
+            tokens = max(0.0, tokens)
+            allowed = False
+        self.buckets[key] = (tokens, now)
+        self.buckets.move_to_end(key)
+        if len(self.buckets) > self.max_keys:
+            self.buckets.popitem(last=False)
+        return allowed
+
+
+class SubnetTokenBucket(TokenBucketTable):
     @staticmethod
     def _to_slash24(ip: str) -> str:
         parts = ip.split(".")
         return f"{parts[0]}.{parts[1]}.{parts[2]}.0/24" if len(parts) == 4 else ip
 
-    def allow(self, src_ip: str, now: float) -> Tuple[bool, str]:
+    def allow_ip(self, src_ip: str, now: float) -> Tuple[bool, str]:
         subnet = self._to_slash24(src_ip)
-        tokens, last_ts = self.buckets.get(subnet, (self.capacity, now))
-        elapsed = max(0.0, now - last_ts)
-        tokens = min(self.capacity, tokens + elapsed * self.refill_rate) - 1.0
-        self.buckets[subnet] = (tokens, now)
-        self.buckets.move_to_end(subnet)
-        if len(self.buckets) > self.max_subnets:
-            self.buckets.popitem(last=False)
-        return (tokens >= 0.0), subnet
+        return super().allow(subnet, now), subnet
 
 
-def extract_ja4_lite(payload: bytes) -> Optional[str]:
+def _is_grease(val: int) -> bool:
+    return (val & 0x0F0F) == 0x0A0A and ((val >> 12) == ((val >> 4) & 0x0F))
+
+
+def _format_alpn_tag(alpn_bytes: bytes) -> str:
+    if not alpn_bytes:
+        return "00"
+    first, last = alpn_bytes[0], alpn_bytes[-1]
+    is_alnum = lambda b: (0x30 <= b <= 0x39) or (0x41 <= b <= 0x5A) or (0x61 <= b <= 0x7A)
+    if is_alnum(first) and is_alnum(last):
+        return f"{chr(first)}{chr(last)}"
+    hex_str = alpn_bytes.hex()
+    return f"{hex_str[0]}{hex_str[-1]}"
+
+
+def extract_ja4(payload: bytes) -> Optional[str]:
+    """
+    Spec-aligned JA4 TLS ClientHello fingerprint (t{ver}{sni}{c_cnt}{e_cnt}{alpn}_{c_hash}_{e_hash}).
+    Parses TLS version (preferring supported_versions 0x002b), SNI presence (0x0000),
+    ALPN (0x0010), sorted non-GREASE ciphers, sorted non-GREASE extensions (excluding SNI/ALPN),
+    and ordered signature algorithms (0x000d).
+    """
     if len(payload) < 46 or payload[0] != 0x16 or payload[1] != 0x03 or payload[5] != 0x01:
         return None
     try:
+        rec_len = struct.unpack("!H", payload[3:5])[0]
+        hs_len = int.from_bytes(payload[6:9], "big")
+        if 5 + rec_len > len(payload) or 9 + hs_len > len(payload):
+            return None
+        hs_end = 9 + hs_len
+
         client_ver = struct.unpack("!H", payload[9:11])[0]
-        ver_tag = {0x0303: "t12", 0x0304: "t13", 0x0301: "t10"}.get(client_ver, "t00")
         sid_len = payload[43]
-        cs_offset = 44 + sid_len
-        if cs_offset + 2 > len(payload):
+        pos = 44 + sid_len
+        if pos + 2 > hs_end:
             return None
-        cs_len = struct.unpack("!H", payload[cs_offset : cs_offset + 2])[0]
-        cs_start, cs_end = cs_offset + 2, cs_offset + 2 + cs_len
-        if cs_end > len(payload) or cs_len % 2 != 0:
+
+        cs_len = struct.unpack("!H", payload[pos : pos + 2])[0]
+        pos += 2
+        if pos + cs_len > hs_end or cs_len % 2 != 0:
             return None
-        ciphers = [
-            f"{struct.unpack('!H', payload[i:i+2])[0]:04x}"
-            for i in range(cs_start, cs_end, 2)
+
+        raw_ciphers = [
+            struct.unpack("!H", payload[i : i + 2])[0]
+            for i in range(pos, pos + cs_len, 2)
         ]
-        ciphers = sorted(c for c in ciphers if not (c[0] == c[2] and c[1] == "a" and c[3] == "a"))
-        digest = hashlib.sha256(",".join(ciphers).encode()).hexdigest()[:12]
-        return f"{ver_tag}_{len(ciphers):02d}_{digest}"
+        ciphers = sorted(f"{c:04x}" for c in raw_ciphers if not _is_grease(c))
+        pos += cs_len
+
+        if pos + 1 > hs_end:
+            return None
+        comp_len = payload[pos]
+        pos += 1 + comp_len
+        if pos > hs_end:
+            return None
+
+        has_sni = False
+        alpn_tag = "00"
+        highest_supported_ver = None
+        ext_count = 0
+        filtered_exts = []
+        sig_algs = []
+
+        if pos + 2 <= hs_end:
+            ext_total_len = struct.unpack("!H", payload[pos : pos + 2])[0]
+            pos += 2
+            ext_end = pos + ext_total_len
+            if ext_end > hs_end:
+                return None
+
+            while pos + 4 <= ext_end:
+                ext_type, ext_len = struct.unpack("!HH", payload[pos : pos + 4])
+                pos += 4
+                if pos + ext_len > ext_end:
+                    return None
+                ext_data = payload[pos : pos + ext_len]
+                pos += ext_len
+
+                if _is_grease(ext_type):
+                    continue
+                ext_count += 1
+
+                if ext_type == 0x0000:  # SNI
+                    has_sni = True
+                elif ext_type == 0x0010:  # ALPN
+                    if len(ext_data) >= 3:
+                        proto_len = ext_data[2]
+                        if 3 + proto_len <= len(ext_data):
+                            alpn_tag = _format_alpn_tag(ext_data[3 : 3 + proto_len])
+                else:
+                    filtered_exts.append(f"{ext_type:04x}")
+                    if ext_type == 0x002B and len(ext_data) >= 3:  # supported_versions
+                        vlen = ext_data[0]
+                        if 1 + vlen <= len(ext_data) and vlen % 2 == 0:
+                            vers = [
+                                struct.unpack("!H", ext_data[i : i + 2])[0]
+                                for i in range(1, 1 + vlen, 2)
+                            ]
+                            vers = [v for v in vers if not _is_grease(v)]
+                            if vers:
+                                highest_supported_ver = max(vers)
+                    elif ext_type == 0x000D and len(ext_data) >= 2:  # signature_algorithms
+                        slen = struct.unpack("!H", ext_data[0:2])[0]
+                        if 2 + slen <= len(ext_data) and slen % 2 == 0:
+                            for i in range(2, 2 + slen, 2):
+                                sa = struct.unpack("!H", ext_data[i : i + 2])[0]
+                                if not _is_grease(sa):
+                                    sig_algs.append(f"{sa:04x}")
+
+        eff_ver = highest_supported_ver if highest_supported_ver is not None else client_ver
+        ver_tag = {0x0304: "13", 0x0303: "12", 0x0302: "11", 0x0301: "10", 0x0300: "s3"}.get(eff_ver, "00")
+        sni_char = "d" if has_sni else "i"
+        c_cnt = min(len(ciphers), 99)
+        e_cnt = min(ext_count, 99)
+
+        ja4_a = f"t{ver_tag}{sni_char}{c_cnt:02d}{e_cnt:02d}{alpn_tag}"
+        ja4_b = hashlib.sha256(",".join(ciphers).encode()).hexdigest()[:12] if ciphers else "000000000000"
+
+        if filtered_exts:
+            ext_str = ",".join(sorted(filtered_exts))
+            if sig_algs:
+                ext_str = f"{ext_str}_{','.join(sig_algs)}"
+            ja4_c = hashlib.sha256(ext_str.encode()).hexdigest()[:12]
+        else:
+            ja4_c = "000000000000"
+
+        return f"{ja4_a}_{ja4_b}_{ja4_c}"
     except struct.error:
         return None
 
 
-def build_demo_tls_client_hello(ciphers=(0x1301, 0x1302)) -> bytes:
+def build_demo_tls_client_hello(
+    ciphers=(0x1301, 0x1302),
+    sni: Optional[str] = "example.com",
+    alpn: Optional[str] = "h2",
+    sig_algs=(0x0403, 0x0804),
+) -> bytes:
+    """Build a valid TLS 1.3 ClientHello with standard extensions for testing JA4."""
     cs_bytes = b"".join(struct.pack("!H", c) for c in ciphers)
+    exts = bytearray()
+
+    sv_data = b"\x02\x03\x04"
+    exts += struct.pack("!HH", 0x002B, len(sv_data)) + sv_data
+
+    if sni:
+        host = sni.encode("ascii")
+        sni_entry = b"\x00" + struct.pack("!H", len(host)) + host
+        sni_data = struct.pack("!H", len(sni_entry)) + sni_entry
+        exts += struct.pack("!HH", 0x0000, len(sni_data)) + sni_data
+
+    if alpn:
+        ap = alpn.encode("ascii")
+        alpn_list = bytes([len(ap)]) + ap
+        alpn_data = struct.pack("!H", len(alpn_list)) + alpn_list
+        exts += struct.pack("!HH", 0x0010, len(alpn_data)) + alpn_data
+
+    if sig_algs:
+        sa_raw = b"".join(struct.pack("!H", sa) for sa in sig_algs)
+        sa_data = struct.pack("!H", len(sa_raw)) + sa_raw
+        exts += struct.pack("!HH", 0x000D, len(sa_data)) + sa_data
+
     body = (
-        struct.pack("!H", 0x0304)
+        struct.pack("!H", 0x0303)
         + b"\x00" * 32
         + b"\x00"
         + struct.pack("!H", len(cs_bytes)) + cs_bytes
         + b"\x01\x00"
+        + struct.pack("!H", len(exts)) + bytes(exts)
     )
     handshake = b"\x01" + len(body).to_bytes(3, "big") + body
     return b"\x16\x03\x01" + struct.pack("!H", len(handshake)) + handshake
@@ -312,7 +514,7 @@ def canonical_key(src_ip: str, sport: int, dst_ip: str, dport: int, proto_iana: 
 
 
 # ---------------------------------------------------------------------------
-# 3. UNICORN ENGINE v2.2 (13 FEATURES)
+# 3. UNICORN ENGINE v2.2.1 (HARDENED 4-LAYER PIPELINE)
 # ---------------------------------------------------------------------------
 
 class UnicornEngineV22:
@@ -323,8 +525,9 @@ class UnicornEngineV22:
         schema_path: Optional[str] = None,
         backend: str = "auto",
         c_lib_path: Optional[str] = None,
+        tls_blocklist: Optional[Iterable[str]] = None,
     ):
-        self.thresholds = load_thresholds(schema_path)
+        self.thresholds = load_and_validate_schema(schema_path)
         self.model, self.backend = load_booster(
             txt_path,
             json_path,
@@ -332,14 +535,21 @@ class UnicornEngineV22:
             c_lib_arg=c_lib_path,
             thresholds=self.thresholds,
         )
+        self.tls_blocklist: FrozenSet[str] = (
+            frozenset(tls_blocklist) if tls_blocklist is not None else DEFAULT_TLS_BLOCKLIST
+        )
         self.active_flows: OrderedDict[tuple, FlowState] = OrderedDict()
-        self.verdict_cache: OrderedDict[tuple, Tuple[str, float]] = OrderedDict()
+        self.verdict_cache: OrderedDict[tuple, CachedVerdict] = OrderedDict()
         self.subnet_guard = SubnetTokenBucket(SUBNET_BUCKET_CAPACITY, SUBNET_REFILL_RATE)
+        self.src_flow_guard = TokenBucketTable(SRC_NEW_FLOW_CAPACITY, SRC_NEW_FLOW_REFILL)
         self.stats = {
             "total_pkts": 0,
             "cache_hits": 0,
+            "cache_revalidations": 0,
             "deep_inferences": 0,
             "subnet_blocks": 0,
+            "protocol_blocks": 0,
+            "src_flow_blocks": 0,
             "tls_blocks": 0,
             "verdicts": {name: 0 for name in CLASS_MAP.values()},
             "ml_latency_ms": [],
@@ -349,7 +559,7 @@ class UnicornEngineV22:
         for table, ttl in ((self.active_flows, FLOW_TTL_SEC), (self.verdict_cache, VERDICT_TTL_SEC)):
             expired = []
             for k, v in table.items():
-                ts = v.last_active if isinstance(v, FlowState) else v[1]
+                ts = v.last_active if isinstance(v, FlowState) else v.cached_at
                 if (now - ts) > ttl:
                     expired.append(k)
                 else:
@@ -375,24 +585,48 @@ class UnicornEngineV22:
         if self.stats["total_pkts"] % CLEANUP_INTERVAL_PKTS == 0:
             self._evict_stale(now)
 
-        # Layer 1: /24 Subnet Token Bucket
-        ok, subnet = self.subnet_guard.allow(src_ip, now)
+        # Layer 1: /24 Subnet Token Bucket (non-negative clamped)
+        ok, subnet = self.subnet_guard.allow_ip(src_ip, now)
         if not ok:
             self.stats["subnet_blocks"] += 1
             return "DROP", f"SUBNET_RATE_LIMIT ({subnet})"
 
-        # Layer 2: O(1) Bidirectional 5-Tuple Verdict Cache
+        # Layer 1.5a: Deterministic L4 Protocol Sanity Guard (oversized pure TCP SYN)
+        is_pure_syn = (proto_iana == 6) and ((tcp_flags & 0x12) == 0x02)
+        if is_pure_syn and pkt_len > MAX_PURE_SYN_BYTES:
+            self.stats["protocol_blocks"] += 1
+            return "DROP", f"PROTO_ANOMALY (oversized_syn={pkt_len}B)"
+
+        # Layer 2: O(1) Bidirectional 5-Tuple Verdict Cache with BENIGN Re-Validation
         key = canonical_key(src_ip, sport, dst_ip, dport, proto_iana)
         if key in self.verdict_cache:
-            label, ts = self.verdict_cache[key]
-            if (now - ts) <= VERDICT_TTL_SEC:
-                self.verdict_cache.move_to_end(key)
-                self.stats["cache_hits"] += 1
-                return ("ALLOW" if label == "BENIGN" else "DROP"), f"CACHE_HIT ({label})"
-            del self.verdict_cache[key]
+            entry = self.verdict_cache[key]
+            if (now - entry.cached_at) <= VERDICT_TTL_SEC:
+                if entry.label != "BENIGN":
+                    self.verdict_cache.move_to_end(key)
+                    self.stats["cache_hits"] += 1
+                    return "DROP", f"CACHE_HIT ({entry.label})"
 
-        # Layer 3: Bidirectional Flow Accumulator
+                # Re-validate cached BENIGN flow on TCP SYN violation or packet-budget expiry
+                syn_violation = is_pure_syn and entry.established_tcp
+                budget_exceeded = entry.hits >= BENIGN_CACHE_MAX_PKTS
+                if not syn_violation and not budget_exceeded:
+                    entry.hits += 1
+                    self.verdict_cache.move_to_end(key)
+                    self.stats["cache_hits"] += 1
+                    return "ALLOW", "CACHE_HIT (BENIGN)"
+
+                del self.verdict_cache[key]
+                self.stats["cache_revalidations"] += 1
+            else:
+                del self.verdict_cache[key]
+
+        # Layer 3: Bidirectional Flow Accumulator + Cross-Tuple New-Flow Guard
         if key not in self.active_flows:
+            if not self.src_flow_guard.allow(src_ip, now):
+                self.stats["src_flow_blocks"] += 1
+                return "DROP", f"SRC_FLOW_RATE_LIMIT ({src_ip})"
+
             if len(self.active_flows) >= MAX_ACTIVE_FLOWS:
                 self.active_flows.popitem(last=False)
             self.active_flows[key] = FlowState(
@@ -408,7 +642,7 @@ class UnicornEngineV22:
         flow.last_active = now
         flow.pkt_sizes.append(pkt_len)
 
-        if proto_iana == 6:  # Standard TCP flags: FIN=0x01, SYN=0x02, RST=0x04, PSH=0x08
+        if proto_iana == 6:
             if tcp_flags & 0x02:
                 flow.seen_syn = True
             if tcp_flags & 0x08:
@@ -418,12 +652,12 @@ class UnicornEngineV22:
             if tcp_flags & 0x01:
                 flow.seen_fin = True
             if flow.tls_fingerprint is None and dport == 443 and payload:
-                fp = extract_ja4_lite(payload)
+                fp = extract_ja4(payload)
                 if fp:
                     flow.tls_fingerprint = fp
-                    if fp in MALICIOUS_TLS_FINGERPRINTS:
+                    if fp in self.tls_blocklist:
                         self.stats["tls_blocks"] += 1
-                        self._cache_verdict(key, "MALICIOUS_TLS", now)
+                        self._cache_verdict(key, "MALICIOUS_TLS", now, established_tcp=False)
                         del self.active_flows[key]
                         return "DROP", f"JA4_MATCH ({fp})"
 
@@ -455,7 +689,8 @@ class UnicornEngineV22:
 
         label = CLASS_MAP[final_cls]
         self.stats["verdicts"][label] += 1
-        self._cache_verdict(key, label, now)
+        established_tcp = (proto_iana == 6) and (flow.bwd_pkts > 0 or flow.seen_psh)
+        self._cache_verdict(key, label, now, established_tcp=established_tcp)
         del self.active_flows[key]
 
         return ("ALLOW" if final_cls == 0 else "DROP"), reason
@@ -491,10 +726,12 @@ class UnicornEngineV22:
             mean_iat, iat_std, flags_mask, float(flow.proto_iana),
         ]
 
-    def _cache_verdict(self, key: tuple, label: str, now: float):
+    def _cache_verdict(self, key: tuple, label: str, now: float, established_tcp: bool = False):
         if len(self.verdict_cache) >= MAX_VERDICT_CACHE:
             self.verdict_cache.popitem(last=False)
-        self.verdict_cache[key] = (label, now)
+        self.verdict_cache[key] = CachedVerdict(
+            label=label, cached_at=now, hits=0, established_tcp=established_tcp
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -508,7 +745,18 @@ def run_test_suite(
     backend: str = "auto",
     c_lib_path: Optional[str] = None,
 ):
-    engine = UnicornEngineV22(txt_path, json_path, schema_path, backend=backend, c_lib_path=c_lib_path)
+    demo_ioc_hello = build_demo_tls_client_hello(
+        ciphers=(0x002F, 0x0035), sni=None, alpn=None, sig_algs=(0x0201,)
+    )
+    demo_ioc_ja4 = extract_ja4(demo_ioc_hello)
+    engine = UnicornEngineV22(
+        txt_path,
+        json_path,
+        schema_path,
+        backend=backend,
+        c_lib_path=c_lib_path,
+        tls_blocklist={demo_ioc_ja4} if demo_ioc_ja4 else set(),
+    )
     print(f"[*] Loaded backend: {engine.backend}")
     print(f"[*] Active thresholds: {engine.thresholds}\n")
     t0 = time.time()
@@ -549,10 +797,9 @@ def run_test_suite(
             ml_res = (act, rsn)
     print(f"[Test 3] Volumetric UDP DDoS      | ML: {ml_res} | Final: {(act, rsn)}")
 
-    # Test 4: Malicious TLS 1.3 ClientHello (instant 1st-packet JA4-lite DROP)
-    demo_hello = build_demo_tls_client_hello()
-    act, rsn = engine.process_packet("198.51.100.12", "10.0.0.1", 60123, 443, 6, 180, 0x18, demo_hello, t0 + 1.0)
-    print(f"[Test 4] Malicious TLS 1.3 (JA4)  | Instant: {(act, rsn)}")
+    # Test 4: Configured JA4 IoC Match (instant 1st-packet DROP)
+    act, rsn = engine.process_packet("198.51.100.12", "10.0.0.1", 60123, 443, 6, 180, 0x18, demo_ioc_hello, t0 + 1.0)
+    print(f"[Test 4] Configured JA4 IoC Match | Instant: {(act, rsn)}")
 
     # Test 5: IP-Rotating Distributed Subnet Flood
     t = t0 + 5.0
@@ -567,12 +814,15 @@ def run_test_suite(
     lats = engine.stats["ml_latency_ms"]
     avg_ms = float(np.mean(lats)) if lats else 0.0
     print("\n=== TELEMETRY ===")
-    print(f"  total_pkts:      {engine.stats['total_pkts']}")
-    print(f"  cache_hits:      {engine.stats['cache_hits']}")
-    print(f"  deep_inferences: {engine.stats['deep_inferences']} (avg {avg_ms:.3f} ms / {avg_ms * 1000.0:.1f} us/flow)")
-    print(f"  subnet_blocks:   {engine.stats['subnet_blocks']}")
-    print(f"  tls_blocks:      {engine.stats['tls_blocks']}")
-    print(f"  verdicts:        {engine.stats['verdicts']}")
+    print(f"  total_pkts:          {engine.stats['total_pkts']}")
+    print(f"  cache_hits:          {engine.stats['cache_hits']}")
+    print(f"  cache_revalidations: {engine.stats['cache_revalidations']}")
+    print(f"  deep_inferences:     {engine.stats['deep_inferences']} (avg {avg_ms:.3f} ms / {avg_ms * 1000.0:.1f} us/flow)")
+    print(f"  subnet_blocks:       {engine.stats['subnet_blocks']}")
+    print(f"  protocol_blocks:     {engine.stats['protocol_blocks']}")
+    print(f"  src_flow_blocks:     {engine.stats['src_flow_blocks']}")
+    print(f"  tls_blocks:          {engine.stats['tls_blocks']}")
+    print(f"  verdicts:            {engine.stats['verdicts']}")
 
 
 def run_live(
@@ -612,18 +862,13 @@ def run_live(
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description="Unicorn Engine v2.2")
-    p.add_argument(
-        "--backend",
-        choices=("auto", "c", "lgbm", "json"),
-        default="auto",
-        help="Inference backend: auto (C -> LightGBM -> JSON), c, lgbm, or json",
-    )
-    p.add_argument("--c-lib", default=None, help="Path to compiled Phase 3 library (unicorn.dll / libunicorn.so)")
-    p.add_argument("--txt", default=None, help="Path to unicorn_lgbm.txt")
-    p.add_argument("--json", default=None, help="Fallback path to unicorn_trees.json")
-    p.add_argument("--schema", default=None, help="Path to feature_schema.json")
-    p.add_argument("--live", action="store_true", help="Attach to live network interface via Scapy")
+    p = argparse.ArgumentParser(description="Unicorn Engine v2.2.1")
+    p.add_argument("--backend", choices=("auto", "c", "lgbm", "json"), default="auto")
+    p.add_argument("--c-lib", default=None)
+    p.add_argument("--txt", default=None)
+    p.add_argument("--json", default=None)
+    p.add_argument("--schema", default=None)
+    p.add_argument("--live", action="store_true")
     p.add_argument("--iface", default="eth0")
     args = p.parse_args()
 
