@@ -1,3 +1,4 @@
+[edge_shield_readme.md](https://github.com/user-attachments/files/37001836/edge_shield_readme.md)
 # Edge Shield / Unicorn Engine (v2.2.1): Stateful Fixed-Point Network Defense
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)
@@ -74,17 +75,80 @@ The shipped model (`models/unicorn_lgbm.txt`) was trained externally on Kaggle a
 Edge_Shield/
 ├── README.md
 └── unicorn-engine/
-    ├── unicorn_engine_v22.py        # Hardened v2.2.1 4-layer engine, 5-scenario suite & live sniffer
-    ├── build_phase3.py              # LightGBM -> fixed-point int64 C transpiler, compiler & parity check
+    ├── unicorn_engine_v22.py         # Hardened v2.2.1 4-layer engine, 5-scenario suite & live sniffer
+    ├── build_phase3.py               # LightGBM -> fixed-point int64 C transpiler, compiler & parity check
     ├── c_engine/
-    │   ├── unicorn_model.h          # Generated zero-float 16-byte node table (900 trees, 83,610 nodes)
-    │   ├── unicorn_lib.c            # Shared library exports (unicorn_predict_raw, unicorn_predict_gated)
-    │   ├── bench_unicorn.c          # Standalone 100k-flow pure-C latency benchmark
-    │   ├── c_backend.py             # Thread-safe ctypes wrapper (pre-faulted, +/-inf safe, NaN-strict)
-    │   ├── unicorn.dll              # Prebuilt Windows x86_64 UCRT standalone library
-    │   └── bench_unicorn.exe        # Prebuilt Windows x86_64 benchmark binary
+    │   ├── unicorn_model.h           # Generated zero-float 16-byte node table (900 trees, 83,610 nodes)
+    │   ├── unicorn_lib.c             # Shared library exports (unicorn_predict_raw, unicorn_predict_gated)
+    │   ├── bench_unicorn.c           # Standalone 100k-flow pure-C latency benchmark
+    │   ├── c_backend.py              # Thread-safe ctypes wrapper (pre-faulted, +/-inf safe, NaN-strict)
+    │   ├── unicorn.dll               # Prebuilt Windows x86_64 UCRT standalone library
+    │   └── bench_unicorn.exe         # Prebuilt Windows x86_64 benchmark binary
     ├── models/
-    │   ├── unicorn_lgbm.txt         # Native LightGBM text booster (13 features, 900 trees)
-    │   └── feature_schema.json      # Validated 13-feature schema & per-class gating thresholds
+    │   ├── unicorn_lgbm.txt          # Native LightGBM text booster (13 features, 900 trees)
+    │   └── feature_schema.json       # Validated 13-feature schema & per-class gating thresholds
     └── tests/
         └── test_audit_regressions.py # Adversarial regression suite (ED1-ED6)
+```
+
+---
+
+## Quick Start
+
+### 1. Install Dependencies
+
+```bash
+cd unicorn-engine
+pip install numpy lightgbm
+# Optional (required only for --live packet capture):
+pip install scapy
+```
+
+### 2. Compile the C Library on Linux / macOS
+
+Windows x86_64 ships with a prebuilt `c_engine/unicorn.dll`. On **Linux or macOS**, compile `libunicorn.so` / `libunicorn.dylib` once before running `--backend c` or `auto` (otherwise `auto` falls back to `lightgbm-native`):
+
+```bash
+# Automatic transpile + compile + 500-flow parity check:
+python build_phase3.py
+
+# Or compile directly from the shipped C source on Linux:
+gcc -O3 -shared -fPIC -std=c99 c_engine/unicorn_lib.c -lm -o c_engine/libunicorn.so
+```
+
+### 3. Run Verification & Adversarial Regression Tests
+
+```bash
+# 5-scenario pipeline verification (Fixed-Point C and Native LightGBM)
+python unicorn_engine_v22.py --backend c
+python unicorn_engine_v22.py --backend lgbm
+
+# Audit regression suite (schema lock, +/-inf/NaN, token clamping, JA4, cache hijacking, SYN/rotation)
+python tests/test_audit_regressions.py
+```
+
+### 4. Passive Live Interface Monitoring
+
+```bash
+# Linux / macOS (requires root or CAP_NET_RAW)
+sudo python unicorn_engine_v22.py --live --iface eth0 --backend c
+
+# Windows (requires Npcap + elevated terminal)
+python unicorn_engine_v22.py --live --iface "Wi-Fi" --backend c
+```
+
+---
+
+## Known Limitations
+
+* **Payload-Only Exploits:** Because L3/L4 metadata excludes application payloads, low-rate single-request SQLi/XSS/RCE exploits embedded in normal HTTP flows require an upstream WAF or DPI layer.
+* **Sub-Window Low-and-Slow Probes:** Oversized pure SYNs (`> 256 B`) and rapid 5-tuple rotation (`> 20` burst / `5/s` per source IP) are blocked deterministically, but slow probes sending `<= 5` packets per 5-tuple below the per-source and `/24` rate limits remain outside flow-statistical ML coverage.
+* **User-Space Capture:** `--live` uses Scapy for passive user-space monitoring. Inline line-rate packet dropping requires porting the bounded-loop node table into a Linux XDP/eBPF program backed by BPF maps.
+
+---
+
+## Dataset References
+
+* **CICIoT2023:** E. C. P. Neto et al., *"CICIoT2023: A Real-Time Dataset and Benchmark for Large-Scale Attacks in IoT Environment,"* Sensors, vol. 23, no. 13, p. 5941, 2023.
+* **Bot-IoT:** N. Koroniotis, N. Moustafa, E. Sitnikova, and B. Turnbull, *"Towards the development of realistic botnet dataset in the Internet of Things for network forensic analytics: Bot-IoT dataset,"* Future Generation Computer Systems, vol. 100, pp. 779–796, 2019.
+* **CIC-IDS-2017 & CSE-CIC-IDS-2018:** Canadian Institute for Cybersecurity (UNB) / Communications Security Establishment (CSE).
